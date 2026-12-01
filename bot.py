@@ -3054,7 +3054,10 @@ async def make_sub_guard():
     port = u.port or (443 if u.scheme == "https" else 80)
     guard = SubGuard(u.hostname, port, own_ip=await _public_ip(), relays=relay_hosts(u.hostname),
                      duckdns_token=DUCKDNS_TOKEN, rf_check=rf_check.check_targets, notify=notify_admin,
-                     trusted=SUB_RELAY_IPS)
+                     trusted=SUB_RELAY_IPS,
+                     fallback_note=("Подписчики могут пользоваться запасными ссылками серверов (SUB_PER_SERVER): "
+                                    "они открываются с самих серверов и продолжают обновляться."
+                                    if per_server_mode() else ""))
     await guard.relay_ips()
     if DUCKDNS_TOKEN and not guard.duckdns_domain:
         log.warning("DUCKDNS_TOKEN задан, но %s - не домен duckdns.org: переключать адрес бот не будет.",

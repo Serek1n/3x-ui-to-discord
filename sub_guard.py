@@ -29,8 +29,12 @@ CONFIRM_CHECKS = 2   # столько проверок подряд «недос
 
 class SubGuard:
     def __init__(self, host: str, port: int, *, own_ip: str = "", relays=(), duckdns_token: str = "",
-                 rf_check=None, notify=None, resolve=None, duckdns_update=None, probe=None, trusted=None):
+                 rf_check=None, notify=None, resolve=None, duckdns_update=None, probe=None, trusted=None,
+                 fallback_note: str = ""):
         self.host = host
+        # Чем люди могут пользоваться, пока адрес заблокирован (например, ссылками
+        # серверов при SUB_PER_SERVER). Есть запасной путь - это предупреждение, не авария.
+        self.fallback_note = fallback_note
         self.port = port
         self.own_ip = own_ip
         # IP или домены запасных точек (домен - адрес VPN-сервера из .env и т.п.)
@@ -131,6 +135,11 @@ class SubGuard:
             return "unknown"   # перепроверим в следующий раз: у check-host бывают сбои
 
         if not self.can_switch:
+            if self.fallback_note:
+                await self.notify(
+                    f"Адрес подписки {self.host} ({current}) не открывается из России.\n" + self.fallback_note,
+                    title="Адрес подписки недоступен из РФ", level="warn", key="sub_blocked", cooldown=6 * 3600)
+                return "stuck"
             await self.notify(
                 "Из России не открывается адрес подписки: приложения не могут её обновить (сами VPN-серверы "
                 "работают). Чтобы бот переключал адрес сам, поставьте запасную точку входа на VPN-сервер "
@@ -142,6 +151,7 @@ class SubGuard:
         others = [ip for ip in await self.candidates() if ip != current]
         # Только те, через которые подписка действительно открывается (точка входа стоит).
         alive = await asyncio.gather(*(self.probe(ip) for ip in others))
+        not_installed = [ip for ip, ok in zip(others, alive) if not ok]
         others = [ip for ip, ok in zip(others, alive) if ok]
         results = await self.rf_check({ip: f"{ip}:{self.port}" for ip in others}) if others else {}
         best = None
@@ -150,12 +160,22 @@ class SubGuard:
             if best:
                 break
         if best is None:
-            await self.notify(
-                "Ни сервер бота, ни запасные точки входа не открываются из России. Поставьте `relay.sh` на "
-                "другой сервер и добавьте его IP в `SUB_RELAYS`.",
-                title="Адрес подписки: все точки заблокированы", level="error", key="sub_stuck",
-                cooldown=6 * 3600,
-                fields=[(ip, results[ip].label if results.get(ip) else "нет данных") for ip in others[:10]])
+            level = "warn" if self.fallback_note else "error"
+            note = ("\n" + self.fallback_note) if self.fallback_note else ""
+            if not others:
+                # Переключаться некуда: точка входа (relay.sh) не стоит ни на одном сервере.
+                await self.notify(
+                    f"Адрес подписки {self.host} ({current}) не открывается из России, а переключить его не на "
+                    f"что: запасная точка входа (`relay.sh`) не установлена ни на одном сервере"
+                    f"{f' из {len(not_installed)} проверенных' if not_installed else ''}." + note,
+                    title="Адрес подписки недоступен из РФ", level=level, key="sub_stuck", cooldown=6 * 3600)
+            else:
+                await self.notify(
+                    "Ни сервер бота, ни запасные точки входа не открываются из России. Поставьте `relay.sh` на "
+                    "другой сервер." + note,
+                    title="Адрес подписки: все точки заблокированы", level=level, key="sub_stuck",
+                    cooldown=6 * 3600,
+                    fields=[(ip, results[ip].label if results.get(ip) else "нет данных") for ip in others[:10]])
             return "stuck"
 
         try:

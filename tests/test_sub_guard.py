@@ -154,6 +154,27 @@ async def test_auto_relays_from_env():
     check(bot.relay_hosts("fi.example.org") == ["nl.example.org", "203.0.113.99"], "домен подписки в списке точек")
 
 
+async def test_no_relay_installed_message():
+    """Точка входа нигде не стоит - честное сообщение, а не «все заблокированы»."""
+    w = World(states={BOT: BLOCKED}, dead={R1, R2})
+    g = guard(w)
+    await g.check()
+    check(await g.check() == "stuck" and not w.updates, "")
+    title, level, text = w.notes[-1]
+    check(title == "Адрес подписки недоступен из РФ" and "не установлена ни на одном сервере" in text, w.notes[-1])
+    check(level == "error", level)
+
+
+async def test_fallback_makes_it_warning():
+    w = World(states={BOT: BLOCKED}, dead={R1, R2})
+    g = guard(w)
+    g.fallback_note = "Есть запасные ссылки серверов."
+    await g.check()
+    await g.check()
+    title, level, text = w.notes[-1]
+    check(level == "warn" and "Есть запасные ссылки серверов." in text, w.notes[-1])
+
+
 async def test_relays_not_rate_limited():
     import aiohttp
     from link_server import LinkServer
@@ -182,5 +203,6 @@ sub_guard.CONFIRM_CHECKS = 2
 run([test_ok_does_nothing, test_switch_after_two_blocked_checks, test_single_glitch_resets,
      test_skips_blocked_relay_prefers_ok_over_partial, test_back_to_bot_when_relay_blocked, test_all_blocked_alerts,
      test_without_token_only_alerts, test_not_duckdns_only_alerts, test_duckdns_refused, test_relays_by_domain,
-     test_server_without_relay_is_skipped, test_auto_relays_from_env, test_relays_not_rate_limited,
+     test_server_without_relay_is_skipped, test_auto_relays_from_env, test_no_relay_installed_message,
+     test_fallback_makes_it_warning, test_relays_not_rate_limited,
      test_relay_script])
