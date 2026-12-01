@@ -117,6 +117,25 @@ if ! systemctl is-active --quiet "$SERVICE"; then
 fi
 
 MY_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+
+# Домен этого сервера: ищем среди доменов, на которые выпущены сертификаты
+# (3x-ui кладёт их в /root/cert/<домен>/, certbot - в /etc/letsencrypt/live/<домен>/).
+MY_DOMAIN=""
+for d in /root/cert/*/ /etc/letsencrypt/live/*/; do
+  [ -d "$d" ] || continue
+  name="$(basename "$d")"
+  [[ "$name" == *.* ]] || continue
+  if getent ahostsv4 "$name" | awk '{print $1}' | grep -qx "$MY_IP"; then
+    MY_DOMAIN="$name"
+    break
+  fi
+done
+
 echo
-echo "Готово. Точка входа работает: $MY_IP:$PORT -> $BOT_IP:$PORT"
-echo "Добавьте этот IP в .env бота: SUB_RELAYS=$MY_IP (несколько - через запятую)"
+echo "Готово. Точка входа работает: ${MY_DOMAIN:-$MY_IP}:$PORT -> $BOT_IP:$PORT"
+echo "Если в .env бота SUB_RELAYS=auto и этот сервер есть в блоках XUI_ - бот найдёт точку сам."
+if [ -n "$MY_DOMAIN" ]; then
+  echo "Иначе добавьте домен: SUB_RELAYS=$MY_DOMAIN (несколько - через запятую)"
+else
+  echo "Иначе добавьте домен этого сервера (или IP $MY_IP) в SUB_RELAYS, через запятую"
+fi
