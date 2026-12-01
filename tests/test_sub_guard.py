@@ -175,6 +175,47 @@ async def test_fallback_makes_it_warning():
     check(level == "warn" and "Есть запасные ссылки серверов." in text, w.notes[-1])
 
 
+async def test_probe_reads_split_response():
+    """Через интернет заголовки и тело ответа приходят отдельно - проверка должна дочитывать."""
+    import asyncio
+    import ssl
+    import subprocess
+    import tempfile
+    d = tempfile.mkdtemp()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/k.pem",
+                    "-out", f"{d}/c.pem", "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(f"{d}/c.pem", f"{d}/k.pem")
+
+    async def handle(reader, writer, body=b"ok"):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.3)            # тело - отдельным пакетом
+        writer.write(body)
+        await writer.drain()
+        writer.close()
+
+    async def bad(reader, writer):
+        await handle(reader, writer, b"no")
+
+    good_srv = await asyncio.start_server(handle, "127.0.0.1", 18631, ssl=sctx)
+    bad_srv = await asyncio.start_server(bad, "127.0.0.2", 18631, ssl=sctx)
+    orig = sub_guard.ssl.create_default_context
+    sub_guard.ssl.create_default_context = lambda *a, **k: orig(*a, **k) if (a or k) else orig(cafile=f"{d}/c.pem")
+    try:
+        g = SubGuard("localhost", 18631)
+        check(await g._probe("127.0.0.1") is True, f"рабочая точка не прошла: {g.probe_errors}")
+        check(await g._probe("127.0.0.2") is False and "неожиданный ответ" in g.probe_errors["127.0.0.2"],
+              g.probe_errors)
+        check(await g._probe("127.0.0.3") is False and "127.0.0.3" in g.probe_errors, "нет причины")
+    finally:
+        sub_guard.ssl.create_default_context = orig
+        good_srv.close()
+        bad_srv.close()
+
+
 async def test_relays_not_rate_limited():
     import aiohttp
     from link_server import LinkServer
@@ -204,5 +245,5 @@ run([test_ok_does_nothing, test_switch_after_two_blocked_checks, test_single_gli
      test_skips_blocked_relay_prefers_ok_over_partial, test_back_to_bot_when_relay_blocked, test_all_blocked_alerts,
      test_without_token_only_alerts, test_not_duckdns_only_alerts, test_duckdns_refused, test_relays_by_domain,
      test_server_without_relay_is_skipped, test_auto_relays_from_env, test_no_relay_installed_message,
-     test_fallback_makes_it_warning, test_relays_not_rate_limited,
+     test_fallback_makes_it_warning, test_probe_reads_split_response, test_relays_not_rate_limited,
      test_relay_script])

@@ -35,6 +35,7 @@ class SubGuard:
         # Чем люди могут пользоваться, пока адрес заблокирован (например, ссылками
         # серверов при SUB_PER_SERVER). Есть запасной путь - это предупреждение, не авария.
         self.fallback_note = fallback_note
+        self.probe_errors: dict = {}   # IP -> почему точка входа не прошла проверку
         self.port = port
         self.own_ip = own_ip
         # IP или домены запасных точек (домен - адрес VPN-сервера из .env и т.п.)
@@ -100,18 +101,41 @@ class SubGuard:
 
     async def _probe(self, ip: str) -> bool:
         """Открывается ли подписка через этот IP: TLS с именем домена, ответ /health = ok.
-        Так бот не переключит домен на сервер, где точка входа не установлена."""
+        Так бот не переключит домен на сервер, где точка входа не установлена.
+        Причина неудачи - в self.probe_errors[ip] (для оповещения)."""
+        writer = None
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(
                 ip, self.port, ssl=ssl.create_default_context(), server_hostname=self.host), 10)
             writer.write(f"GET /health HTTP/1.1\r\nHost: {self.host}\r\nConnection: close\r\n\r\n".encode())
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), 10)
-            writer.close()
+            # Ответ может прийти несколькими пакетами (заголовки отдельно от тела) -
+            # читаем до закрытия соединения.
+            data = b""
+            deadline = asyncio.get_running_loop().time() + 10
+            while len(data) < 65536:
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                chunk = await asyncio.wait_for(reader.read(4096), left)
+                if not chunk:
+                    break
+                data += chunk
             head, _, body = data.decode("latin-1").partition("\r\n\r\n")
-            return head.startswith("HTTP/1.1 200") and body.strip().endswith("ok")
-        except (OSError, asyncio.TimeoutError, ssl.SSLError):
-            return False
+            if head.startswith("HTTP/1.1 200") and body.strip().endswith("ok"):
+                self.probe_errors.pop(ip, None)
+                return True
+            self.probe_errors[ip] = f"неожиданный ответ: {head.splitlines()[0][:60] if head else 'пусто'}"
+        except asyncio.TimeoutError:
+            self.probe_errors[ip] = "не отвечает (порт закрыт или точка входа не установлена)"
+        except ssl.SSLError as e:
+            self.probe_errors[ip] = f"ошибка сертификата: {getattr(e, 'reason', None) or e}"
+        except OSError as e:
+            self.probe_errors[ip] = f"не подключается: {e.strerror or e}"
+        finally:
+            if writer is not None:
+                writer.close()
+        return False
 
     async def check(self) -> str:
         """Одна проверка. Возвращает: ok / blocked / switched / stuck / unknown."""
@@ -168,7 +192,8 @@ class SubGuard:
                     f"Адрес подписки {self.host} ({current}) не открывается из России, а переключить его не на "
                     f"что: запасная точка входа (`relay.sh`) не установлена ни на одном сервере"
                     f"{f' из {len(not_installed)} проверенных' if not_installed else ''}." + note,
-                    title="Адрес подписки недоступен из РФ", level=level, key="sub_stuck", cooldown=6 * 3600)
+                    title="Адрес подписки недоступен из РФ", level=level, key="sub_stuck", cooldown=6 * 3600,
+                    fields=[(ip, self.probe_errors.get(ip, "нет ответа"), False) for ip in not_installed[:10]])
             else:
                 await self.notify(
                     "Ни сервер бота, ни запасные точки входа не открываются из России. Поставьте `relay.sh` на "
