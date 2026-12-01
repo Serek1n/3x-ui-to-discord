@@ -159,7 +159,45 @@ async def test_myvpn_shows_all_links():
     check(re.search(r"Нидерланды: .*/subsrv/" + re.escape(tok(10)), text), text)
 
 
+async def test_reissue_dm_has_links_once():
+    """Сообщение после перевыпуска: блок запасных ссылок один раз."""
+    m = Member(11, V, guild=home)
+    await bot.sync_member(m)
+    sent = []
+
+    class Resp:
+        async def edit_message(self, **kw):
+            pass
+
+    class Follow:
+        async def send(self, text=None, **kw):
+            sent.append(text)
+
+    class I:
+        user = m
+        response = Resp()
+        followup = Follow()
+    m.dms.clear()
+    bot._reissue_times.clear()
+    await bot.ConfirmReissueView(11).confirm.callback(I())
+    dm = "\n".join(m.dms)
+    check(dm.count("Запасные ссылки") == 1, f"в личке блок {dm.count('Запасные ссылки')} раз")
+    check("\n".join(t for t in sent if t).count("Запасные ссылки") == 1, "в ответе блок не один раз")
+    check(f"{NL_SUB}/{tok(11)}" in dm, "в личке нет новой ссылки NL")
+
+
+async def test_long_list_split():
+    text, extra = bot._split_extra("основное", None)
+    check(text == "основное" and extra == "", "")
+    long_extra = "\n\n**Запасные ссылки** - x:\n" + "\n".join(f"• S{i}: https://s{i}.example/" + "a" * 90
+                                                               for i in range(20))
+    text, extra = bot._split_extra("основное" + long_extra, None)
+    check(text == "основное" and extra.startswith("**Запасные ссылки**") and len(extra) > 1900,
+          "длинный список не вынесен отдельно")
+
+
 run([test_grant_gives_link_per_server_each_with_all, test_only_configs_no_subscription_loops,
      test_manual_links_and_old_scheme_cleanup, test_migration_existing_clients, test_reissue_changes_all_links,
      test_offline_server_does_not_shrink, test_recreated_client_keeps_links, test_revoke_removes_everywhere,
-     test_with_bot_subscription_no_duplicates, test_myvpn_shows_all_links], setup=setup)
+     test_with_bot_subscription_no_duplicates, test_myvpn_shows_all_links,
+     test_reissue_dm_has_links_once, test_long_list_split], setup=setup)

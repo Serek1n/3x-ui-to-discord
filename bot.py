@@ -546,11 +546,28 @@ def find_member(user_id: int):
     return g.get_member(user_id) if g is not None else None
 
 
+EXTRA_LINKS_MARK = "**Запасные ссылки**"
+
+
+def _split_extra(text: str, link: str | None):
+    """(основной текст, запасные ссылки отдельным сообщением или "").
+    Блок запасных ссылок добавляется один раз, даже если он уже есть в тексте;
+    если вместе не влезают в лимит Discord (2000), запасные уходят отдельно."""
+    extra = ""
+    if EXTRA_LINKS_MARK in text:
+        text, sep, rest = text.partition("\n\n" + EXTRA_LINKS_MARK)
+        extra = (EXTRA_LINKS_MARK + rest) if sep else ""
+    elif link:
+        extra = extra_links_text(link).lstrip("\n")
+    if extra and len(text) + len(extra) + 2 <= 1900:
+        return text + "\n\n" + extra, ""
+    return text, extra
+
+
 async def send_dm(user, text: str, link: str | None = None):
     """Пишет пользователю в ЛС (с QR-кодом, если передана ссылка). Закрытые
     ЛС не считаются ошибкой."""
-    if link:
-        text += extra_links_text(link)
+    text, extra = _split_extra(text, link)
     try:
         if link:
             view = nexus_view(link)
@@ -560,6 +577,8 @@ async def send_dm(user, text: str, link: str | None = None):
                 await user.send(text, file=make_qr_file(link))
         else:
             await user.send(text)
+        for i in range(0, len(extra), 1900):
+            await user.send(extra[i:i + 1900])
         return True
     except (discord.Forbidden, discord.HTTPException):
         log.info("Не удалось написать в ЛС пользователю %s", getattr(user, "id", user))
@@ -1490,11 +1509,14 @@ class ConfirmReissueView(discord.ui.View):
             await notify_admin("Ключи заменятся автоматически, когда серверы снова будут доступны: "
                                + ", ".join(failed), key=f"reissue:{discord_id}", level="warn",
                                title="Перевыпуск: не все серверы", who=[discord_id])
+        shown, extra = _split_extra(text, link)
         view = nexus_view(link)
         if view is not None:
-            await interaction.followup.send(text, file=make_qr_file(link), view=view, ephemeral=True)
+            await interaction.followup.send(shown, file=make_qr_file(link), view=view, ephemeral=True)
         else:
-            await interaction.followup.send(text, file=make_qr_file(link), ephemeral=True)
+            await interaction.followup.send(shown, file=make_qr_file(link), ephemeral=True)
+        if extra:
+            await interaction.followup.send(extra[:1990], ephemeral=True)
         await send_dm(interaction.user, text, link)
         db.log_event(discord_id, "reissue")
         now = time.time()
@@ -1588,13 +1610,16 @@ async def myvpn(interaction: discord.Interaction):
         lines.append(f"Использовано: ↑{traffic[0] / 1024 ** 3:.2f} ГБ / ↓{traffic[1] / 1024 ** 3:.2f} ГБ")
 
     link = user_link(sub)
-    lines.append(f"Ссылка: {link}" + extra_links_text(link))
+    lines.append(f"Ссылка: {link}")
+    shown, extra = _split_extra("\n".join(lines), link)
     await interaction.followup.send(
-        "\n".join(lines),
+        shown,
         file=make_qr_file(link),
         view=MyVPNView(interaction.user.id, can_reissue=api_mode(), sub_id=link_id(sub)),
         ephemeral=True,
     )
+    if extra:
+        await interaction.followup.send(extra[:1990], ephemeral=True)
 
 
 def _fmt_speed(bytes_per_sec: float) -> str:
