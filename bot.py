@@ -3058,6 +3058,8 @@ async def make_sub_guard():
                      fallback_note=("Подписчики могут пользоваться запасными ссылками серверов (SUB_PER_SERVER): "
                                     "они открываются с самих серверов и продолжают обновляться."
                                     if per_server_mode() else ""))
+    if not BOT_PUBLIC_IP:
+        guard.own_ip_fn = _public_ip   # IP сервера бота мог смениться - узнаём при каждой проверке
     await guard.relay_ips()
     if DUCKDNS_TOKEN and not guard.duckdns_domain:
         log.warning("DUCKDNS_TOKEN задан, но %s - не домен duckdns.org: переключать адрес бот не будет.",

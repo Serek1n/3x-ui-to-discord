@@ -36,6 +36,9 @@ class SubGuard:
         # серверов при SUB_PER_SERVER). Есть запасной путь - это предупреждение, не авария.
         self.fallback_note = fallback_note
         self.probe_errors: dict = {}   # IP -> почему точка входа не прошла проверку
+        self.names: dict = {}          # IP -> домен, из которого он получен (для оповещений)
+        self.unresolved: set = set()   # домены, которые не удалось разрешить
+        self.own_ip_fn = None          # async () -> свой IP (обновляется при каждой проверке)
         self.port = port
         self.own_ip = own_ip
         # IP или домены запасных точек (домен - адрес VPN-сервера из .env и т.п.)
@@ -84,15 +87,33 @@ class SubGuard:
     async def relay_ips(self) -> list:
         """IP запасных точек (домены разрешаются при каждой проверке)."""
         ips = []
+        self.names = {}
         for name in self.relays:
             ip = await self._ip_of(name)
-            if ip and ip not in ips:
+            if not ip:
+                self.unresolved.add(name)
+                continue
+            self.unresolved.discard(name)
+            if ip not in ips:
                 ips.append(ip)
+                if name != ip:
+                    self.names[ip] = name
         self.trusted.clear()
         self.trusted.update(ips)
         return ips
 
+    def label(self, ip: str) -> str:
+        """«домен (IP)» - чтобы было видно, во что домен превратился сейчас."""
+        if ip == self.own_ip:
+            return f"сервер бота ({ip})"
+        return f"{self.names[ip]} ({ip})" if ip in self.names else ip
+
     async def candidates(self) -> list:
+        if self.own_ip_fn is not None:
+            try:
+                self.own_ip = await self.own_ip_fn() or self.own_ip
+            except Exception as e:
+                log.warning("Не удалось узнать свой IP: %s", e)
         out = []
         for ip in [self.own_ip] + await self.relay_ips():
             if ip and ip not in out:
@@ -193,14 +214,17 @@ class SubGuard:
                     f"что: запасная точка входа (`relay.sh`) не установлена ни на одном сервере"
                     f"{f' из {len(not_installed)} проверенных' if not_installed else ''}." + note,
                     title="Адрес подписки недоступен из РФ", level=level, key="sub_stuck", cooldown=6 * 3600,
-                    fields=[(ip, self.probe_errors.get(ip, "нет ответа"), False) for ip in not_installed[:10]])
+                    fields=[(self.label(ip), self.probe_errors.get(ip, "нет ответа"), False)
+                            for ip in not_installed[:10]]
+                    + [(name, "домен не разрешается в IP", False) for name in sorted(self.unresolved)[:5]])
             else:
                 await self.notify(
                     "Ни сервер бота, ни запасные точки входа не открываются из России. Поставьте `relay.sh` на "
                     "другой сервер." + note,
                     title="Адрес подписки: все точки заблокированы", level=level, key="sub_stuck",
                     cooldown=6 * 3600,
-                    fields=[(ip, results[ip].label if results.get(ip) else "нет данных") for ip in others[:10]])
+                    fields=[(self.label(ip), results[ip].label if results.get(ip) else "нет данных")
+                            for ip in others[:10]])
             return "stuck"
 
         try:
@@ -217,7 +241,7 @@ class SubGuard:
         self.last["switched_to"] = best
         where = "сервер бота" if best == self.own_ip else "запасную точку входа"
         await self.notify(
-            f"IP {current} заблокирован в России, домен {self.host} переключён на {where} {best}. Ссылки у людей "
+            f"IP {current} заблокирован в России, домен {self.host} переключён на {where} {self.label(best)}. Ссылки у людей "
             f"прежние, приложения обновят подписку в течение нескольких минут.",
             title="Адрес подписки переключён", level="ok")
         log.warning("Домен %s переключён с %s на %s", self.host, current, best)

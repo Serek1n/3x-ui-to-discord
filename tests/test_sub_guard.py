@@ -175,6 +175,37 @@ async def test_fallback_makes_it_warning():
     check(level == "warn" and "Есть запасные ссылки серверов." in text, w.notes[-1])
 
 
+async def test_card_shows_domains():
+    """В оповещении - домен сервера и IP, в который он сейчас разрешается."""
+    w = World(states={BOT: BLOCKED}, names={"pl.example.org": R1, "nl.example.org": R2}, dead={R1, R2})
+    g = guard(w, relays=("pl.example.org", "nl.example.org", "gone.example.org"))
+    w.names["gone.example.org"] = ""
+    await g.check()
+    await g.check()
+    note = w.notes[-1]
+    check(note[0] == "Адрес подписки недоступен из РФ", note)
+    w2 = World(states={BOT: BLOCKED}, names={"pl.example.org": R1}, dead={R1})
+    fields = []
+
+    async def capture(text, **kw):
+        fields.extend(kw.get("fields") or [])
+    g2 = guard(w2, relays=("pl.example.org",))
+    g2.notify = capture
+    await g2.check()
+    await g2.check()
+    check(fields and fields[0][0] == f"pl.example.org ({R1})", f"поля: {fields}")
+
+
+async def test_new_ip_of_domain_is_used():
+    """Сменили IP сервера (обновили домен) - следующая проверка берёт новый IP."""
+    new_ip = "203.0.113.77"
+    w = World(states={BOT: BLOCKED}, names={"pl.example.org": R1}, dead={R1})
+    g = guard(w, relays=("pl.example.org",))
+    await g.check()
+    w.names["pl.example.org"] = new_ip          # IP сменили, домен обновили
+    check(await g.check() == "switched" and w.updates == [new_ip], f"переключено на {w.updates}")
+
+
 async def test_probe_reads_split_response():
     """Через интернет заголовки и тело ответа приходят отдельно - проверка должна дочитывать."""
     import asyncio
@@ -245,5 +276,6 @@ run([test_ok_does_nothing, test_switch_after_two_blocked_checks, test_single_gli
      test_skips_blocked_relay_prefers_ok_over_partial, test_back_to_bot_when_relay_blocked, test_all_blocked_alerts,
      test_without_token_only_alerts, test_not_duckdns_only_alerts, test_duckdns_refused, test_relays_by_domain,
      test_server_without_relay_is_skipped, test_auto_relays_from_env, test_no_relay_installed_message,
-     test_fallback_makes_it_warning, test_probe_reads_split_response, test_relays_not_rate_limited,
+     test_fallback_makes_it_warning, test_card_shows_domains, test_new_ip_of_domain_is_used,
+     test_probe_reads_split_response, test_relays_not_rate_limited,
      test_relay_script])
