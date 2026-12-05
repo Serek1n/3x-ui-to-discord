@@ -215,10 +215,12 @@ class LinkServer:
 
     def __init__(self, sub_url_for, *, host: str = "0.0.0.0", port: int = 8444,
                  cert: str = "", key: str = "", download_url: str = "", logo_path: str = "",
-                 sub_content=None, trusted_ips=()):
+                 sub_content=None, trusted_ips=(), extra_routes=None):
         self.sub_url_for = sub_url_for
         # sub_content(token) -> (тело, заголовки) | None (нет такой подписки) | "unavailable"
         self.sub_content = sub_content
+        # extra_routes(app) - дополнительные адреса (привязка приложения, device_link.py).
+        self.extra_routes = extra_routes
         # Запасные точки входа (deploy/relay.sh): через них идут запросы всех
         # пользователей сразу, поэтому лимит по IP к ним не применяется.
         self.trusted_ips = set(trusted_ips)
@@ -336,6 +338,8 @@ class LinkServer:
         app.router.add_get("/health", self.handle_health)
         app.router.add_get("/logo.png", self.handle_logo)
         app.router.add_get("/fonts/{name}", self.handle_font)
+        if self.extra_routes is not None:
+            self.extra_routes(app)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         host = self.host

@@ -66,6 +66,7 @@ from xui_client import XUIClient, XUIError  # noqa: E402
 from xui_api import XUIApi, recent_ips  # noqa: E402
 import rf_check  # noqa: E402
 from link_server import LinkServer  # noqa: E402
+from device_link import DeviceLinker  # noqa: E402
 from bot_sub import SubAggregator, rename as sub_rename  # noqa: E402
 from sub_guard import SubGuard  # noqa: E402
 from admin_log import AdminLog  # noqa: E402
@@ -208,6 +209,8 @@ BOT_PUBLIC_IP = _env("BOT_PUBLIC_IP", "")
 SUB_GUARD_MINUTES = _env_int("SUB_GUARD_MINUTES", "15")
 NEXUS_LINK_HOST = _env("NEXUS_LINK_HOST", "0.0.0.0")
 NEXUS_LINK_PORT = _env_int("NEXUS_LINK_PORT", "8444")
+# Куда ведёт кнопка «Открыть Discord» в окне привязки Nexus (сервер или канал бота).
+NEXUS_LINK_OPEN_URL = _env("NEXUS_LINK_OPEN_URL", "https://discord.com/app")
 # Сертификат и ключ (те же файлы, что у панели 3x-ui). Без них переходник
 # слушает только 127.0.0.1 - для варианта за nginx с https.
 NEXUS_LINK_CERT = _env("NEXUS_LINK_CERT", "")
@@ -347,6 +350,7 @@ def duplicate_extras() -> list:
 
 
 link_server: LinkServer | None = None
+device_linker: DeviceLinker | None = None
 
 
 class VPNBot(discord.Client):
@@ -1503,6 +1507,9 @@ class ConfirmReissueView(discord.ui.View):
         _reissue_times[self.owner_id] = now
         text = ("Ссылка перевыпущена ✅ Старая и все добавленные по ней конфиги больше не работают.\n"
                 f"Добавьте новую подписку в приложение заново:\n{link}") + extra_links_text(link)
+        if db.list_devices(discord_id):
+            text += "\n\nВ Nexus, подключённом через /nexus, новая ссылка появится сама."
+
         if failed:
             text += ("\n\n⚠️ Серверы " + ", ".join(failed) + " сейчас недоступны - они появятся в подписке "
                      "автоматически, когда снова заработают (обновите подписку в приложении позже).")
@@ -1620,6 +1627,99 @@ async def myvpn(interaction: discord.Interaction):
     )
     if extra:
         await interaction.followup.send(extra[:1990], ephemeral=True)
+
+
+class ConfirmLinkView(discord.ui.View):
+    """«Подключить устройство?» после /nexus <код>."""
+
+    def __init__(self, owner_id: int, code: str, device: str):
+        super().__init__(timeout=300)
+        self.owner_id, self.code, self.device = owner_id, code, device
+
+    @discord.ui.button(label="Подключить", emoji="🔗", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Это не ваш код.", ephemeral=True)
+            return
+        ok = device_linker is not None and device_linker.confirm(
+            self.code, str(self.owner_id), account=interaction.user.name)
+        await interaction.response.edit_message(
+            content=(f"Готово ✅ «{self.device}» подключён - подписка появится в Nexus через пару секунд.\n"
+                     "Когда ссылка изменится, Nexus обновит её сам. Отключить устройства - команда /nexus."
+                     if ok else "Код истёк или уже использован. Получите новый в Nexus."),
+            view=None)
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено - устройство не подключено.", view=None)
+
+
+class UnlinkDevicesView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+
+    @discord.ui.button(label="Отключить все устройства", style=discord.ButtonStyle.danger)
+    async def unlink(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Это не ваши устройства.", ephemeral=True)
+            return
+        n = db.delete_devices(str(self.owner_id))
+        await interaction.response.edit_message(
+            content=f"Отключено устройств: {n}. Подписка в них останется, но обновлять ссылку сами они не будут.",
+            view=None)
+
+
+@tree.command(name="nexus", description="Подключить приложение Nexus: введите код из приложения")
+@app_commands.describe(code="6 цифр из окна «Войти через Discord» в Nexus")
+async def nexus_cmd(interaction: discord.Interaction, code: str | None = None):
+    await interaction.response.defer(ephemeral=True)
+    discord_id = str(interaction.user.id)
+    if device_linker is None:
+        await interaction.followup.send("Подключение приложения сейчас недоступно.", ephemeral=True)
+        return
+    if not code:
+        devices = db.list_devices(discord_id)
+        if not devices:
+            await interaction.followup.send(
+                "В Nexus нажмите «Добавить» → «Войти через Discord» и отправьте сюда `/nexus <код>`.",
+                ephemeral=True)
+            return
+        lines = ["Подключённые устройства Nexus:"]
+        for d in devices:
+            seen = f" · был в сети <t:{d['last_seen']}:R>" if d["last_seen"] else ""
+            lines.append(f"• {d['name'] or 'Nexus'} - с <t:{d['created_at']}:d>{seen}")
+        await interaction.followup.send("\n".join(lines), view=UnlinkDevicesView(interaction.user.id),
+                                        ephemeral=True)
+        return
+    code = re.sub(r"[\s-]", "", code)
+    if not re.fullmatch(r"\d{6}", code):
+        await interaction.followup.send("Код - это 6 цифр из окна Nexus.", ephemeral=True)
+        return
+    if device_linker.rate_code.hit(discord_id):
+        await interaction.followup.send("Слишком много попыток. Подождите 10 минут.", ephemeral=True)
+        return
+    device = device_linker.pending(code)
+    if device is None:
+        await interaction.followup.send("Код не найден или истёк. Получите новый в Nexus.", ephemeral=True)
+        return
+    sub = db.get_subscription(discord_id)
+    if not sub:
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        member = member or find_member(interaction.user.id)
+        if member and access(member) & WATCHED_KINDS:
+            await _safe_sync(member, quiet=True)
+            sub = db.get_subscription(discord_id)
+    if not sub:
+        text = "У вас пока нет подписки - подключать нечего. Оформите доступ через Boosty."
+        if BOOSTY_URL:
+            text += f"\n{BOOSTY_URL}"
+        await interaction.followup.send(text, ephemeral=True, suppress_embeds=True)
+        return
+    await interaction.followup.send(
+        f"Подключить устройство «{device}» к вашей подписке?\n"
+        "Подтверждайте, только если код показан в вашем Nexus: устройство получит вашу ссылку.",
+        view=ConfirmLinkView(interaction.user.id, code, device), ephemeral=True)
 
 
 def _fmt_speed(bytes_per_sec: float) -> str:
@@ -3282,6 +3382,18 @@ async def _setup():
     if NEXUS_LINK_BASE:
         global link_server
 
+        def _device_linker():
+            # «Войти через Discord» в Nexus (device_link.py).
+            global device_linker
+
+            def _account(discord_id):
+                sub = db.get_subscription(str(discord_id))
+                return (plain_user_url(sub) if sub else None), ""
+
+            device_linker = DeviceLinker(_account, lambda: NEXUS_LINK_BASE, title=SUB_TITLE,
+                                         open_url=NEXUS_LINK_OPEN_URL, trusted_ips=SUB_RELAY_IPS)
+            return device_linker
+
         def _sub_url_for(sub_id: str):
             # Страница открывается для любой подписки из базы. Срок здесь не
             # проверяется: у неначатого пробного периода он ещё не известен, а
@@ -3294,7 +3406,8 @@ async def _setup():
                                  cert=NEXUS_LINK_CERT, key=NEXUS_LINK_KEY,
                                  download_url=NEXUS_DOWNLOAD_URL, logo_path=AVATAR_FILE,
                                  sub_content=serve_subscription if BOT_SUBSCRIPTION else None,
-                                 trusted_ips=SUB_RELAY_IPS)
+                                 trusted_ips=SUB_RELAY_IPS,
+                                 extra_routes=_device_linker().add_routes)
         try:
             await link_server.start()
         except Exception as e:

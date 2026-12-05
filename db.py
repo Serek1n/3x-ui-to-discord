@@ -10,6 +10,7 @@
     'trial' - пробный период по роли TRIAL_ROLE_NAME, со сроком.
 """
 
+import hashlib
 import os
 import sqlite3
 import secrets
@@ -103,6 +104,69 @@ CREATE TABLE IF NOT EXISTS tokens (
     created_at INTEGER NOT NULL
 )
 """
+
+
+# Устройства, привязанные к аккаунту через приложение Nexus («Войти через
+# Discord»). В базе - только SHA-256 токена устройства: утечка базы не даёт
+# готовых токенов. Устройство само узнаёт по токену актуальную ссылку.
+DEVICES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    name       TEXT NOT NULL DEFAULT '',
+    account    TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+MAX_DEVICES = 10   # на один аккаунт; самое старое вытесняется
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def add_device(discord_id, name, account=""):
+    """Новое устройство; возвращает его токен (показывается один раз)."""
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute("INSERT INTO devices (discord_id, token_hash, name, account, created_at, last_seen) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (str(discord_id), _hash(token), (name or "")[:60], (account or "")[:60], now, now))
+        conn.execute("DELETE FROM devices WHERE discord_id = ? AND id NOT IN (SELECT id FROM devices "
+                     "WHERE discord_id = ? ORDER BY id DESC LIMIT ?)",
+                     (str(discord_id), str(discord_id), MAX_DEVICES))
+    return token
+
+
+def device_by_token(token, touch=True):
+    if not token or len(token) > 128:
+        return None
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM devices WHERE token_hash = ?", (_hash(token),)).fetchone()
+        if row and touch:
+            conn.execute("UPDATE devices SET last_seen = ? WHERE id = ?", (int(time.time()), row["id"]))
+        return dict(row) if row else None
+
+
+def delete_device_by_token(token):
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM devices WHERE token_hash = ?", (_hash(token),)).rowcount
+
+
+def list_devices(discord_id):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT id, name, created_at, last_seen FROM devices WHERE discord_id = ? "
+                            "ORDER BY id", (str(discord_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_devices(discord_id):
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM devices WHERE discord_id = ?", (str(discord_id),)).rowcount
 
 
 def _new_token() -> str:
@@ -203,6 +267,8 @@ def init_db():
         # Адрес бота, с которым человеку отправили ссылку: сменился адрес -
         # ссылку нужно прислать заново.
         _add_column(conn, "ALTER TABLE tokens ADD COLUMN sent_base TEXT NOT NULL DEFAULT ''")
+        conn.execute(DEVICES_SCHEMA)
+        conn.execute("CREATE INDEX IF NOT EXISTS devices_discord ON devices (discord_id)")
         _backfill_events(conn)
 
 
